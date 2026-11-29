@@ -1,0 +1,21 @@
+{
+    "dsh":  {
+                "bundle":  {
+                               "patch":  "./cordis.patch.yml"
+                           }
+            },
+    "description":  "Persona work card for DeepSeek Harness: injects ~/.dsh/memory/persona.md (or \u003cworkspace\u003e/PERSONA.md) into the system prompt automatically.",
+    "type":  "module",
+    "version":  "0.1.0",
+    "files":  [
+                  "index.js",
+                  "cordis.patch.yml"
+              ],
+    "name":  "dsh-persona",
+    "main":  "index.js",
+    "exports":  {
+                    ".":  "./index.js",
+                    "./package.json":  "./package.json"
+                },
+    "license":  "MIT"
+}
