@@ -1,0 +1,354 @@
+/**
+ * dsh-memory —— 跨会话记忆系统（记忆库 + 会话检索）
+ *
+ * 两层：
+ *   记忆层  remember / memory_get / memory_list / memory_search
+ *           往 ~/.dsh/memory/*.md 写结论，按需读回
+ *   检索层  recall_sessions
+ *           翻历史会话原文（依赖 session-query-sqlite）
+ *
+ * 设计依据（LongMemEval 20 题，ICLR 2025 题库）：
+ *   全塞 40 个会话   30.0% 准确率 / 136 万 token
+ *   只给相关片段     85.0% / 12.5 万 token
+ *   墓碑式裁剪       75.0% / 20.9 万 token
+ * 所以：先检索、再决定塞什么，比"塞满再烧"有效得多。
+ *
+ * 设计约束：
+ *   - inject 只要 tools。sessionQuery 在工具内部动态取，
+ *     取不到时只有 recall_sessions 报错，其余四个工具照常工作。
+ */
+export const name = 'dsh-memory'
+export const inject = ['tools']
+
+import { readdirSync, readFileSync, writeFileSync, mkdirSync, existsSync, statSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+
+const MEM_DIR = join(homedir(), '.dsh', 'memory')
+const MAX_BYTES = 256 * 1024
+
+function ensureDir() {
+  if (!existsSync(MEM_DIR)) mkdirSync(MEM_DIR, { recursive: true })
+}
+
+function safeKey(key) {
+  return String(key).replace(/[^\w\u4e00-\u9fa5.-]+/g, '_').slice(0, 80)
+}
+
+function listFiles() {
+  ensureDir()
+  try {
+    return readdirSync(MEM_DIR)
+      .filter(f => f.endsWith('.md'))
+      .map(f => {
+        const p = join(MEM_DIR, f)
+        const st = statSync(p)
+        return { key: f.replace(/\.md$/, ''), path: p, bytes: st.size, mtime: st.mtime }
+      })
+  } catch {
+    return []
+  }
+}
+
+export function apply(ctx) {
+  // ══════════ 记忆层 ══════════
+
+  ctx.tools.register({
+    name: 'remember',
+    description:
+      '把一条结论写进共享记忆库（跨会话、跨工作区可见）。'
+      + '适合记：项目约定、踩过的坑、定过的方案、待办。不适合：临时过程、大段原文。'
+      + '同一个 key 重复写会覆盖，append=true 则追加。',
+    parameters: {
+      type: 'object',
+      properties: {
+        key: { type: 'string', description: '记忆名（短、可读，如 project-conventions / pitfalls）' },
+        value: { type: 'string', description: '内容，markdown 格式' },
+        append: { type: 'boolean', description: 'true = 追加到已有内容，默认覆盖' },
+      },
+      required: ['key', 'value'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          ok: { type: 'boolean' },
+          key: { type: 'string' },
+          path: { type: 'string' },
+          bytes: { type: 'number' },
+          error: { type: 'string' },
+        },
+        required: ['ok', 'key'],
+        additionalProperties: true,
+      },
+      render(_a, v) {
+        return [{ type: 'text', text: v?.ok ? `已记下「${v.key}」（${v.bytes} 字节）→ ${v.path}` : `写入失败：${v?.error ?? '未知'}` }]
+      },
+    },
+    async execute(args) {
+      const key = safeKey(args?.key ?? '')
+      const value = String(args?.value ?? '')
+      if (!key || !value) return { ok: false, key, path: '', bytes: 0, error: 'key 或 value 为空' }
+      ensureDir()
+      const path = join(MEM_DIR, `${key}.md`)
+      try {
+        let content = value
+        if (args?.append && existsSync(path)) content = readFileSync(path, 'utf8') + '\n\n' + value
+        if (Buffer.byteLength(content) > MAX_BYTES) {
+          return { ok: false, key, path, bytes: 0, error: `超过 ${MAX_BYTES} 字节上限（记忆是短条目，不是仓库）` }
+        }
+        writeFileSync(path, content, 'utf8')
+        return { ok: true, key, path, bytes: Buffer.byteLength(content) }
+      } catch (e) {
+        return { ok: false, key, path, bytes: 0, error: String(e?.message ?? e) }
+      }
+    },
+  })
+
+  ctx.tools.register({
+    name: 'memory_get',
+    description: '读一条记忆的完整内容。',
+    parameters: {
+      type: 'object',
+      properties: { key: { type: 'string', description: '记忆名' } },
+      required: ['key'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: { found: { type: 'boolean' }, key: { type: 'string' }, content: { type: 'string' } },
+        required: ['found', 'content'],
+        additionalProperties: true,
+      },
+      render(_a, v) {
+        return [{ type: 'text', text: v?.found ? String(v.content) : `（没有「${v?.key ?? ''}」这条记忆）` }]
+      },
+    },
+    async execute(args) {
+      const key = safeKey(args?.key ?? '')
+      const path = join(MEM_DIR, `${key}.md`)
+      if (!existsSync(path)) return { found: false, key, content: '' }
+      try {
+        return { found: true, key, content: readFileSync(path, 'utf8') }
+      } catch (e) {
+        return { found: false, key, content: `读取失败：${e?.message ?? e}` }
+      }
+    },
+  })
+
+  ctx.tools.register({
+    name: 'memory_list',
+    description: '列出所有记忆（名称、大小、修改时间），用来判断"这件事有没有记过"。',
+    parameters: { type: 'object', properties: {}, additionalProperties: false },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          dir: { type: 'string' },
+          count: { type: 'number' },
+          items: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                key: { type: 'string' },
+                bytes: { type: 'number' },
+                mtime: { type: 'string' },
+              },
+              required: ['key', 'bytes'],
+              additionalProperties: true,
+            },
+          },
+        },
+        required: ['dir', 'count', 'items'],
+        additionalProperties: true,
+      },
+      render(_a, v) {
+        if (!v?.items?.length) return [{ type: 'text', text: `记忆库是空的（${v?.dir ?? ''}）` }]
+        const lines = v.items.map(i => `- ${i.key}  ${i.bytes} 字节  ${i.mtime}`)
+        return [{ type: 'text', text: `记忆库 ${v.dir}（${v.count} 条）\n${lines.join('\n')}` }]
+      },
+    },
+    async execute() {
+      const files = listFiles().sort((a, b) => b.mtime - a.mtime)
+      return {
+        dir: MEM_DIR,
+        count: files.length,
+        items: files.map(f => ({
+          key: f.key,
+          bytes: f.bytes,
+          mtime: f.mtime.toISOString().slice(0, 16).replace('T', ' '),
+        })),
+      }
+    },
+  })
+
+  ctx.tools.register({
+    name: 'memory_search',
+    description:
+      '在记忆库里按关键词搜索（只搜「已沉淀的条目」，不碰历史会话原文）。'
+      + '要翻历史原文用 recall_sessions。',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: '关键词' },
+        limit: { type: 'number', description: '最多几条，默认 5' },
+      },
+      required: ['query'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          count: { type: 'number' },
+          hits: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                key: { type: 'string' },
+                snippet: { type: 'string' },
+              },
+              required: ['key', 'snippet'],
+              additionalProperties: true,
+            },
+          },
+        },
+        required: ['count', 'hits'],
+        additionalProperties: true,
+      },
+      render(_a, v) {
+        if (!v?.hits?.length) return [{ type: 'text', text: '记忆库里没有匹配的条目。' }]
+        const lines = v.hits.map((h, i) => `${i + 1}. 「${h.key}」\n   ${h.snippet}`)
+        return [{ type: 'text', text: `记忆库命中 ${v.count} 条：\n\n${lines.join('\n\n')}` }]
+      },
+    },
+    async execute(args) {
+      const q = String(args?.query ?? '').trim().toLowerCase()
+      if (!q) return { count: 0, hits: [] }
+      const limit = Math.min(Math.max(Number(args?.limit) || 5, 1), 20)
+      const hits = []
+      for (const f of listFiles()) {
+        try {
+          const text = readFileSync(f.path, 'utf8')
+          const idx = text.toLowerCase().indexOf(q)
+          if (idx < 0) continue
+          const start = Math.max(0, idx - 60)
+          hits.push({ key: f.key, snippet: text.slice(start, start + 240).replace(/\s+/g, ' ') })
+          if (hits.length >= limit) break
+        } catch { /* 跳过读不了的文件 */ }
+      }
+      return { count: hits.length, hits }
+    },
+  })
+
+  // ══════════ 检索层（依赖 sessionQuery，缺失时只影响这一个工具）══════════
+
+  ctx.tools.register({
+    name: 'recall_sessions',
+    description:
+      '从历史会话里按关键词检索原文片段（不是整段历史）。'
+      + '适合：确认"上次说过什么"、找没记进记忆库的细节。'
+      + '注意：只返回片段；要完整内容得配合 read 工具翻会话文件。',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: '检索关键词或短语' },
+        limit: { type: 'number', description: '返回几条，默认 5，最大 20' },
+      },
+      required: ['query'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          count: { type: 'number' },
+          hits: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                sessionId: { type: 'string' },
+                title: { type: 'string' },
+                updatedAt: { type: 'string' },
+                snippet: { type: 'string' },
+              },
+              required: ['sessionId', 'title', 'snippet'],
+              additionalProperties: true,
+            },
+          },
+          error: { type: 'string' },
+        },
+        required: ['count'],
+        additionalProperties: true,
+      },
+      render(_a, v) {
+        if (v?.error) return [{ type: 'text', text: `检索失败：${v.error}` }]
+        if (!v?.hits?.length) return [{ type: 'text', text: '没有找到相关会话。' }]
+        const lines = v.hits.map((h, i) =>
+          `${i + 1}. [${h.title || '(无标题)'}] ${h.updatedAt || ''}\n   ${h.snippet || '(无片段)'}\n   id: ${h.sessionId}`)
+        return [{ type: 'text', text: `找到 ${v.count} 条相关会话：\n\n${lines.join('\n\n')}` }]
+      },
+    },
+    async execute(args) {
+      const query = String(args?.query ?? '').trim()
+      if (!query) return { count: 0, hits: [], error: 'query 为空' }
+      const sq = ctx.get('sessionQuery')
+      if (!sq || typeof sq.searchSessions !== 'function') {
+        return {
+          count: 0, hits: [],
+          error: 'sessionQuery 服务不可用（检查 profile 里 session-query-sqlite 的 openAt 是否为 first-search）',
+        }
+      }
+      const limit = Math.min(Math.max(Number(args?.limit) || 5, 1), 20)
+      try {
+        const page = await sq.searchSessions({ query, limit })
+        const items = page?.items ?? []
+        const ids = items.map(h => String(h.header?.id ?? '')).filter(Boolean)
+
+        let titles = new Map()
+        if (ids.length && typeof sq.readTitleSnapshots === 'function') {
+          const pick = (v, depth = 0) => {
+            if (typeof v === 'string') return v
+            if (v && typeof v === 'object' && depth < 3) {
+              for (const k of ['title', 'value', 'text', 'snapshot']) {
+                const got = pick(v[k], depth + 1)
+                if (got) return got
+              }
+            }
+            return ''
+          }
+          try {
+            const snaps = await sq.readTitleSnapshots(ids)
+            const arr = Array.isArray(snaps) ? snaps
+              : Array.isArray(snaps?.items) ? snaps.items
+                : Array.isArray(snaps?.results) ? snaps.results : []
+            for (const s of arr) {
+              const id = String(s?.sessionId ?? s?.id ?? s?.header?.id ?? '')
+              const t = pick(s?.title ?? s?.snapshot ?? s?.value ?? s)
+              if (id && t) titles.set(id, t)
+            }
+          } catch { /* 标题拿不到不影响检索 */ }
+        }
+
+        const hits = items.map((h) => {
+          const id = String(h.header?.id ?? '')
+          const created = Number(h.header?.createdAt ?? 0)
+          return {
+            sessionId: id,
+            title: titles.get(id) || '',
+            updatedAt: created ? new Date(created).toISOString().slice(0, 16).replace('T', ' ') : '',
+            snippet: String(h.bestMatch?.snippet ?? '').slice(0, 400),
+          }
+        })
+        return { count: hits.length, hits }
+      } catch (e) {
+        return { count: 0, hits: [], error: String(e?.message ?? e) }
+      }
+    },
+  })
+}
