@@ -1,0 +1,5 @@
+# dsh-memory bundle layer
+# 注册共享记忆库工具
+- insert:
+    - id: memory
+      name: dsh-memory
