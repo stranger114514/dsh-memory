@@ -1,0 +1,5 @@
+# dsh-persona bundle layer
+# 把人格工作卡注入 system prompt（~/.dsh/memory/persona.md 或 <工作区>/PERSONA.md）
+- insert:
+    - id: persona
+      name: dsh-persona
