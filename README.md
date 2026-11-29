@@ -67,7 +67,23 @@ Copy-Item .\dsh-memory -Destination "$env:USERPROFILE\.dsh\profiles\desktop\node
 #    - insert:
 #        - id: memory
 #          name: dsh-memory
+#          config:
+#            workspace: 'D:\你的工作区'    # 可选
 ```
+
+**`config.workspace`（可选）**：填了之后，`recall_sessions` 会**先只搜这个工作区的会话**，
+不够再补全局。不填就纯全局搜。
+
+```yaml
+# 两种写法等价
+config:
+  workspace: 'D:\my-project'
+# 或者设环境变量
+$env:DSH_WORKSPACE = 'D:\my-project'
+```
+
+**为什么不自动从 `process.cwd()` 推断**：DSH 主机进程的 cwd 通常是安装目录，
+不是会话所在的工作区。会话的真实 cwd 记在 `~/.dsh/sessions/--D-my-project--/` 这种目录名下。
 
 **依赖**：`recall_sessions` 需要会话检索索引开启。base bundle 默认是关的，要在 profile patch 里覆盖：
 
