@@ -1,0 +1,21 @@
+{
+    "dsh":  {
+                "bundle":  {
+                               "patch":  "./cordis.patch.yml"
+                           }
+            },
+    "description":  "Shared memory store for DeepSeek Harness: remember / memory_get / memory_list / memory_search over ~/.dsh/memory/*.md",
+    "type":  "module",
+    "version":  "0.1.0",
+    "files":  [
+                  "index.js",
+                  "cordis.patch.yml"
+              ],
+    "name":  "dsh-memory",
+    "main":  "index.js",
+    "exports":  {
+                    ".":  "./index.js",
+                    "./package.json":  "./package.json"
+                },
+    "license":  "MIT"
+}
