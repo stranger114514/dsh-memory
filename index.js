@@ -55,7 +55,10 @@ function listFiles() {
   }
 }
 
-export function apply(ctx) {
+export function apply(ctx, config) {
+  // 工作区路径：插件配置 → 环境变量 → 进程 cwd（三级兜底，不硬编码）
+  const configuredWorkspace = (config && typeof config.workspace === 'string') ? config.workspace.trim() : ''
+
   // ══════════ 记忆层 ══════════
 
   ctx.tools.register({
@@ -321,20 +324,22 @@ export function apply(ctx) {
       const limit = Math.min(Math.max(Number(args?.limit) || 5, 1), 20)
       try {
         const want = Math.min(limit * 3, 60)
-        // 本地专属：DSH 的 process.cwd() 是安装目录，不是工作区。
-        // 用环境变量指定，兜底硬编码当前唯一的主工作区。
-        const here = (process.env.DSH_WORKSPACE || 'D:\\dddddds').trim()
+        // 当前工作区：插件配置 > DSH_WORKSPACE。
+        // 都没配就跳过工作区优先（DSH 主机进程的 cwd 多为安装目录，不可靠）。
+        const here = (configuredWorkspace || process.env.DSH_WORKSPACE || '').trim()
 
         // 第一轮：只搜当前工作区（同一个词在本工作区的含义更相关）
         let items = []
-        try {
-          const p1 = await sq.searchSessions({
-            query,
-            limit: want,
-            sessionFilters: [{ kind: 'cwd', values: [here] }],
-          })
-          items = [...(p1?.items ?? [])]
-        } catch { /* 不支持 cwd 过滤时静默降级 */ }
+        if (here) {
+          try {
+            const p1 = await sq.searchSessions({
+              query,
+              limit: want,
+              sessionFilters: [{ kind: 'cwd', values: [here] }],
+            })
+            items = [...(p1?.items ?? [])]
+          } catch { /* 不支持 cwd 过滤时静默降级 */ }
+        }
 
         // 第二轮：不够就补全局（保留跨工作区检索能力）
         if (items.length < want) {
