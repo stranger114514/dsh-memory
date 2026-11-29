@@ -320,8 +320,36 @@ export function apply(ctx) {
       }
       const limit = Math.min(Math.max(Number(args?.limit) || 5, 1), 20)
       try {
-        const page = await sq.searchSessions({ query, limit })
-        const items = page?.items ?? []
+        const want = Math.min(limit * 3, 60)
+        // 本地专属：DSH 的 process.cwd() 是安装目录，不是工作区。
+        // 用环境变量指定，兜底硬编码当前唯一的主工作区。
+        const here = (process.env.DSH_WORKSPACE || 'D:\\dddddds').trim()
+
+        // 第一轮：只搜当前工作区（同一个词在本工作区的含义更相关）
+        let items = []
+        try {
+          const p1 = await sq.searchSessions({
+            query,
+            limit: want,
+            sessionFilters: [{ kind: 'cwd', values: [here] }],
+          })
+          items = [...(p1?.items ?? [])]
+        } catch { /* 不支持 cwd 过滤时静默降级 */ }
+
+        // 第二轮：不够就补全局（保留跨工作区检索能力）
+        if (items.length < want) {
+          try {
+            const p2 = await sq.searchSessions({ query, limit: want })
+            const seen = new Set(items.map(h => String(h.header?.id ?? '')))
+            for (const it of (p2?.items ?? [])) {
+              const id = String(it.header?.id ?? '')
+              if (seen.has(id)) continue
+              seen.add(id)
+              items.push(it)
+              if (items.length >= want) break
+            }
+          } catch { /* ignore */ }
+        }
         const ids = items.map(h => String(h.header?.id ?? '')).filter(Boolean)
 
         let titles = new Map()
@@ -352,14 +380,53 @@ export function apply(ctx) {
         const hits = items.map((h) => {
           const id = String(h.header?.id ?? '')
           const created = Number(h.header?.createdAt ?? 0)
+          const d = created ? new Date(created) : null
+          const p2 = (n) => String(n).padStart(2, '0')
+          // 用本地时间（toISOString 是 UTC，会差 8 小时）
+          const local = d
+            ? `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())} ${p2(d.getHours())}:${p2(d.getMinutes())}`
+            : ''
           return {
             sessionId: id,
             title: titles.get(id) || '',
-            updatedAt: created ? new Date(created).toISOString().slice(0, 16).replace('T', ' ') : '',
+            updatedAt: local,
             snippet: String(h.bestMatch?.snippet ?? '').slice(0, 400),
+            cwd: String(h.header?.cwd ?? ''),
+            createdAt: created,
           }
         })
-        return { count: hits.length, hits }
+
+        // ── 个性化重排（本地专属）──
+        // 权重：cwd 匹配 +4 / 最近 7 天 +3 / 30 天内 +1 / 标题命中 +2 / 片段早出现 +1
+        const now = Date.now()
+        const cwd = process.cwd().toLowerCase()
+        const q = query.toLowerCase()
+        const scored = hits.map(h => {
+          let s = 0
+          const hc = (h.cwd || '').toLowerCase().replace(/[\\/]+$/, '')
+          if (hc && cwd.startsWith(hc)) s += 4
+          const age = now - (h.createdAt || 0)
+          if (age >= 0 && age < 7 * 86400e3) s += 3
+          else if (age >= 0 && age < 30 * 86400e3) s += 1
+          if (q && h.title.toLowerCase().includes(q)) s += 2
+          const pos = q ? h.snippet.toLowerCase().indexOf(q) : -1
+          if (pos >= 0 && pos < 60) s += 1
+          return { ...h, _score: s }
+        }).sort((a, b) => b._score - a._score || (b.createdAt || 0) - (a.createdAt || 0))
+
+        // ── 按片段内容去重：同一份文档挂在多个会话上时只留一条 ──
+        const seen = new Set()
+        const deduped = []
+        for (const h of scored) {
+          const sig = h.snippet.slice(0, 120)   // 片段相同 = 同一份内容
+          if (sig && seen.has(sig)) continue
+          if (sig) seen.add(sig)
+          deduped.push(h)
+          if (deduped.length >= limit) break
+        }
+
+        const top = deduped.map(({ _score, cwd: _c, createdAt: _t, ...rest }) => rest)
+        return { count: top.length, hits: top }
       } catch (e) {
         return { count: 0, hits: [], error: String(e?.message ?? e) }
       }
