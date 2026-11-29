@@ -23,6 +23,7 @@ export const inject = ['tools']
 import { readdirSync, readFileSync, writeFileSync, mkdirSync, existsSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { spawn } from 'node:child_process'
 
 const MEM_DIR = join(homedir(), '.dsh', 'memory')
 const MAX_BYTES = 256 * 1024
@@ -58,6 +59,44 @@ function listFiles() {
 export function apply(ctx, config) {
   // 工作区路径：插件配置 → 环境变量 → 进程 cwd（三级兜底，不硬编码）
   const configuredWorkspace = (config && typeof config.workspace === 'string') ? config.workspace.trim() : ''
+  // 子串兜底脚本（可选）：DSH 的 FTS 用 unicode61 分词，中文召回率低，用 grep 补
+  const grepScript = (config && typeof config.grepScript === 'string') ? config.grepScript.trim() : ''
+
+  /** 精确拿当前会话 id（不靠时间猜）。两条路径：agents 服务 → 环境变量。 */
+  function currentSessionId() {
+    try {
+      const agents = ctx.get('agents')
+      const cur = agents?.currentInitiator?.()
+      const id = String(cur?.id ?? '')
+      if (id) return id
+    } catch { /* 降级到环境变量 */ }
+    return String(process.env.DSH_SESSION_ID ?? '')
+  }
+
+  /** 调本地 grep 脚本，补 FTS 漏掉的中文命中 */
+  function runGrep(query, limit) {
+    return new Promise((resolve) => {
+      if (!grepScript || !existsSync(grepScript)) return resolve([])
+      let child
+      try {
+        child = spawn('python', [
+          grepScript, '--query', query, '--limit', String(Math.max(limit, 1)), '--scan', '20',
+        ], { windowsHide: true, env: { ...process.env, PYTHONIOENCODING: 'utf-8' } })
+      } catch { return resolve([]) }
+      let out = ''
+      const timer = setTimeout(() => { try { child.kill() } catch { /* ignore */ } }, 30000)
+      child.stdout.on('data', d => { out += d.toString('utf8') })
+      child.stderr.on('data', () => { /* 忽略 */ })
+      child.on('error', () => { clearTimeout(timer); resolve([]) })
+      child.on('close', () => {
+        clearTimeout(timer)
+        try {
+          const arr = JSON.parse(out.trim() || '[]')
+          resolve(Array.isArray(arr) ? arr : [])
+        } catch { resolve([]) }
+      })
+    })
+  }
 
   // ══════════ 记忆层 ══════════
 
@@ -403,9 +442,11 @@ export function apply(ctx, config) {
 
         // ── 个性化重排（本地专属）──
         // 权重：cwd 匹配 +4 / 最近 7 天 +3 / 30 天内 +1 / 标题命中 +2 / 片段早出现 +1
+        // 本会话 -3：精确按 sessionId 判断（不用时间猜），降权但不剔除
         const now = Date.now()
         const cwd = process.cwd().toLowerCase()
         const q = query.toLowerCase()
+        const selfId = currentSessionId()
         const scored = hits.map(h => {
           let s = 0
           const hc = (h.cwd || '').toLowerCase().replace(/[\\/]+$/, '')
@@ -416,7 +457,9 @@ export function apply(ctx, config) {
           if (q && h.title.toLowerCase().includes(q)) s += 2
           const pos = q ? h.snippet.toLowerCase().indexOf(q) : -1
           if (pos >= 0 && pos < 60) s += 1
-          return { ...h, _score: s }
+          const isSelf = !!selfId && h.sessionId === selfId
+          if (isSelf) s -= 3
+          return { ...h, _score: s, _self: isSelf }
         }).sort((a, b) => b._score - a._score || (b.createdAt || 0) - (a.createdAt || 0))
 
         // ── 按片段内容去重：同一份文档挂在多个会话上时只留一条 ──
@@ -430,7 +473,33 @@ export function apply(ctx, config) {
           if (deduped.length >= limit) break
         }
 
-        const top = deduped.map(({ _score, cwd: _c, createdAt: _t, ...rest }) => rest)
+        const top = deduped.map(({ _score, _self, cwd: _c, createdAt: _t, ...rest }) => ({
+          ...rest,
+          // 精确标注：这条是不是当前会话
+          title: _self ? `${rest.title || '(无标题)'}（本会话）` : rest.title,
+        }))
+
+        // 第三轮：FTS 不够，用子串 grep 兜底（补中文分词漏召回）
+        if (top.length < limit && grepScript) {
+          const have = new Set(top.map(h => h.sessionId))
+          const extra = await runGrep(query, limit - top.length + 2)
+          for (const e of extra) {
+            if (!e.sessionId || have.has(e.sessionId)) continue
+            have.add(e.sessionId)
+            const d = e.time ? new Date(e.time) : null
+            const p2 = (n) => String(n).padStart(2, '0')
+            const isSelf = !!selfId && String(e.sessionId) === selfId
+            top.push({
+              sessionId: e.sessionId,
+              // 兜底路径同样要标「本会话」
+              title: isSelf ? `${e.title || '(子串命中)'}（本会话）` : (e.title || '（子串命中）'),
+              updatedAt: d ? `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())} ${p2(d.getHours())}:${p2(d.getMinutes())}` : '',
+              snippet: String(e.snippet ?? '').slice(0, 400),
+            })
+            if (top.length >= limit) break
+          }
+        }
+
         return { count: top.length, hits: top }
       } catch (e) {
         return { count: 0, hits: [], error: String(e?.message ?? e) }
