@@ -93,6 +93,15 @@ export function apply(ctx) {
       ensureDir()
       const path = join(MEM_DIR, `${key}.md`)
       try {
+        // 覆盖前先备份（同 key 写第二次时，旧内容进 .backup/）
+        if (existsSync(path) && !args?.append) {
+          try {
+            const bakDir = join(MEM_DIR, '.backup')
+            if (!existsSync(bakDir)) mkdirSync(bakDir, { recursive: true })
+            const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
+            writeFileSync(join(bakDir, `${key}-${stamp}.md`), readFileSync(path, 'utf8'), 'utf8')
+          } catch { /* 备份失败不阻止写入 */ }
+        }
         let content = value
         if (args?.append && existsSync(path)) content = readFileSync(path, 'utf8') + '\n\n' + value
         if (Buffer.byteLength(content) > MAX_BYTES) {
@@ -348,6 +357,91 @@ export function apply(ctx) {
         return { count: hits.length, hits }
       } catch (e) {
         return { count: 0, hits: [], error: String(e?.message ?? e) }
+      }
+    },
+  })
+
+  // ══════════ 读会话全文（recall_sessions 只给片段，这个补全文）══════════
+
+  ctx.tools.register({
+    name: 'read_session',
+    description:
+      '读某个历史会话的正文（按时间顺序拼用户和助手的消息）。'
+      + '先用 recall_sessions 找到 sessionId，再用这个读上下文。'
+      + '默认取最后 20 条消息，可调 maxMessages / maxChars。',
+    parameters: {
+      type: 'object',
+      properties: {
+        sessionId: { type: 'string', description: '会话 id（recall_sessions 返回的那个）' },
+        maxMessages: { type: 'number', description: '最多取最后几条消息，默认 20，最大 100' },
+        maxChars: { type: 'number', description: '总字数上限，默认 8000，最大 40000' },
+        keyword: { type: 'string', description: '可选：只返回包含该词的消息' },
+      },
+      required: ['sessionId'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          ok: { type: 'boolean' },
+          sessionId: { type: 'string' },
+          title: { type: 'string' },
+          count: { type: 'number' },
+          text: { type: 'string' },
+          error: { type: 'string' },
+        },
+        required: ['ok', 'sessionId', 'text'],
+        additionalProperties: true,
+      },
+      render(_a, v) {
+        if (!v?.ok) return [{ type: 'text', text: `读取失败：${v?.error ?? '未知'}` }]
+        return [{ type: 'text', text: `【${v.title || v.sessionId}】共 ${v.count} 条消息\n\n${v.text}` }]
+      },
+    },
+    async execute(args) {
+      const sid = String(args?.sessionId ?? '').trim()
+      if (!sid) return { ok: false, sessionId: sid, title: '', count: 0, text: '', error: 'sessionId 为空' }
+      const sq = ctx.get('sessionQuery')
+      if (!sq || typeof sq.readSession !== 'function') {
+        return { ok: false, sessionId: sid, title: '', count: 0, text: '', error: 'sessionQuery 服务不可用' }
+      }
+      const maxMessages = Math.min(Math.max(Number(args?.maxMessages) || 20, 1), 100)
+      const maxChars = Math.min(Math.max(Number(args?.maxChars) || 8000, 500), 40000)
+      const kw = String(args?.keyword ?? '').trim().toLowerCase()
+
+      try {
+        const snap = await sq.readSession(sid)
+        const events = snap?.events ?? []
+        const lines = []
+        for (const ev of events) {
+          const t = String(ev?.type ?? '')
+          if (!/message/.test(t)) continue
+          const msg = ev?.data?.message ?? ev?.data ?? {}
+          const role = String(msg?.role ?? (t.includes('user') ? 'user' : 'assistant'))
+          const blocks = Array.isArray(msg?.content) ? msg.content : []
+          const text = blocks.map(b => (typeof b === 'string' ? b : String(b?.text ?? ''))).join('').trim()
+          if (!text) continue
+          if (kw && !text.toLowerCase().includes(kw)) continue
+          lines.push(`[${role}] ${text}`)
+        }
+        const picked = lines.slice(-maxMessages)
+        let out = ''
+        for (let i = picked.length - 1; i >= 0; i--) {
+          const next = picked[i] + '\n\n' + out
+          if (Buffer.byteLength(next) > maxChars) break
+          out = next
+        }
+        out = out.trim()
+        return {
+          ok: true,
+          sessionId: sid,
+          title: String(snap?.session?.title ?? ''),
+          count: picked.length,
+          text: out || '（这个会话里没有可读的消息）',
+        }
+      } catch (e) {
+        return { ok: false, sessionId: sid, title: '', count: 0, text: '', error: String(e?.message ?? e) }
       }
     },
   })
