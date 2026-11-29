@@ -16,9 +16,9 @@
  *   <工作区>/PERSONA.md                 工作区专属（优先级最高）
  */
 export const name = 'dsh-persona'
-export const inject = ['systemPrompt']
+export const inject = ['systemPrompt', 'tools']
 
-import { readFileSync, readdirSync, existsSync, statSync } from 'node:fs'
+import { readFileSync, readdirSync, existsSync, statSync, writeFileSync, mkdirSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 
@@ -106,6 +106,73 @@ export function apply(ctx) {
       }
 
       return parts.join('\n\n')
+    },
+  })
+
+  // ── 人格补丁：让 AI 自己维护人格卡 ──
+  ctx.tools.register({
+    name: 'persona_patch',
+    description:
+      '给人格工作卡追加一条补丁（AI 自己维护人格，不用手改文件）。'
+      + '适合记：新学到的教训、新定的工作方式、用户明确纠正过的做法。'
+      + '内容会追加到当前生效的人格卡文件末尾，带时间戳。',
+    parameters: {
+      type: 'object',
+      properties: {
+        text: { type: 'string', description: '要追加的内容（markdown，通常一两行）' },
+        section: { type: 'string', description: '可选：补丁归到哪一节，默认「补丁记录」' },
+      },
+      required: ['text'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          ok: { type: 'boolean' },
+          path: { type: 'string' },
+          bytes: { type: 'number' },
+          error: { type: 'string' },
+        },
+        required: ['ok'],
+        additionalProperties: true,
+      },
+      render(_a, v) {
+        return [{ type: 'text', text: v?.ok ? `已打补丁 → ${v.path}（现在 ${v.bytes} 字节）` : `失败：${v?.error ?? '未知'}` }]
+      },
+    },
+    async execute(args) {
+      const text = String(args?.text ?? '').trim()
+      if (!text) return { ok: false, path: '', bytes: 0, error: 'text 为空' }
+
+      // 找当前生效的人格卡：第一个存在的文件；都不存在就建全局的
+      let target = ''
+      for (const p of personaCandidates()) {
+        if (existsSync(p)) { target = p; break }
+      }
+      if (!target) {
+        try {
+          if (!existsSync(MEM_DIR)) mkdirSync(MEM_DIR, { recursive: true })
+        } catch { /* ignore */ }
+        target = join(MEM_DIR, 'persona.md')
+      }
+
+      try {
+        // 本地时间戳（toISOString 是 UTC，会差 8 小时）
+        const d = new Date()
+        const p2 = (n) => String(n).padStart(2, '0')
+        const stamp = `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())} ${p2(d.getHours())}:${p2(d.getMinutes())}`
+        const section = String(args?.section ?? '补丁记录').trim() || '补丁记录'
+        let cur = existsSync(target) ? readFileSync(target, 'utf8') : ''
+        if (!cur.includes(`## ${section}`)) {
+          cur = cur.trimEnd() + `\n\n## ${section}\n`
+        }
+        const next = cur.trimEnd() + `\n\n- ${stamp}  ${text}\n`
+        writeFileSync(target, next, 'utf8')
+        return { ok: true, path: target, bytes: Buffer.byteLength(next) }
+      } catch (e) {
+        return { ok: false, path: target, bytes: 0, error: String(e?.message ?? e) }
+      }
     },
   })
 }
