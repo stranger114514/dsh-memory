@@ -73,8 +73,17 @@ export function apply(ctx, config) {
     return String(process.env.DSH_SESSION_ID ?? '')
   }
 
-  /** 调本地 grep 脚本，补 FTS 漏掉的中文命中 */
+  /** 调本地 grep 脚本，补 FTS 漏掉的中文命中（结果缓存 60 秒） */
+  const grepCache = new Map()   // `${query}|${limit}` -> { at, result }
+  const GREP_TTL_MS = 60_000
+  const GREP_CACHE_MAX = 50
+
   function runGrep(query, limit) {
+    const cacheKey = `${query}|${limit}`
+    const hit = grepCache.get(cacheKey)
+    if (hit && Date.now() - hit.at < GREP_TTL_MS) {
+      return Promise.resolve(hit.result)
+    }
     return new Promise((resolve) => {
       if (!grepScript || !existsSync(grepScript)) return resolve([])
       let child
@@ -90,10 +99,14 @@ export function apply(ctx, config) {
       child.on('error', () => { clearTimeout(timer); resolve([]) })
       child.on('close', () => {
         clearTimeout(timer)
+        let arr = []
         try {
-          const arr = JSON.parse(out.trim() || '[]')
-          resolve(Array.isArray(arr) ? arr : [])
-        } catch { resolve([]) }
+          const parsed = JSON.parse(out.trim() || '[]')
+          arr = Array.isArray(parsed) ? parsed : []
+        } catch { arr = [] }
+        if (arr.length && grepCache.size >= GREP_CACHE_MAX) grepCache.clear()
+        grepCache.set(cacheKey, { at: Date.now(), result: arr })
+        resolve(arr)
       })
     })
   }
